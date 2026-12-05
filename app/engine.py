@@ -13,13 +13,18 @@
 * WAIT 一个句柄时，必须等齐同一轮该组 *所有* 成员的 IBARRIER 发起，
   该轮 barrier 才算完成，WAIT 才能返回。
 * 推进到任何 rank 都无法再前进时停止：全部结束为 completed，否则为 deadlock，
-  并给出互等环、已执行完计划却缺席该轮的成员以及卡住的文件行/组/轮次。
+  并给出互等分量、已执行完计划却缺席该轮的成员以及卡住的文件行/组/轮次。
+* 互等分量即等待图上节点数 >=2 的强连通分量，每个分量只报告一次：
+  列齐彼此可达的全部 rank 与分量内真实的等待边（边注明通信组与轮次，
+  涉及多个组时标 cross_group）。简单环按环路顺序回包；存在分叉等待边的
+  分量按名字排序列出节点与全部边。无环等待链（哪怕上千个 rank）不产生
+  互等分量，卡点仍通过 blocked / wait_for_edges / absent_finished 报全。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 
 class EngineError(ValueError):
@@ -206,41 +211,147 @@ def build_plans_from_ops(groups: Dict[str, List[str]],
 # --------------------------------------------------------------------------- #
 
 def _tarjan_scc(nodes: List[str], edges: Dict[str, List[str]]) -> List[List[str]]:
-    """Tarjan 强连通分量，返回节点数 >=2 的 SCC（即互等环），顺序确定。"""
-    index_counter = [0]
+    """Tarjan 强连通分量（显式栈迭代版）。
+
+    返回节点数 >=2 的 SCC（即互等分量），每个分量内部节点按发现顺序排列；
+    分量之间按其最小节点名排序输出，结果完全确定。
+
+    采用显式栈而不是递归：上千个 rank 串成的无环等待链也不会触碰 Python
+    递归深度限制（递归版会抛 RecursionError，API 层表现为 HTTP 500）。
+    """
+    index_counter = 0
     stack: List[str] = []
     on_stack: Dict[str, bool] = {}
     indices: Dict[str, int] = {}
     lowlink: Dict[str, int] = {}
     result: List[List[str]] = []
 
-    def strongconnect(v: str) -> None:
-        indices[v] = index_counter[0]
-        lowlink[v] = index_counter[0]
-        index_counter[0] += 1
-        stack.append(v)
-        on_stack[v] = True
-        for w in sorted(edges.get(v, [])):
-            if w not in indices:
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif on_stack.get(w):
-                lowlink[v] = min(lowlink[v], indices[w])
-        if lowlink[v] == indices[v]:
-            comp: List[str] = []
-            while True:
-                w = stack.pop()
-                on_stack[w] = False
-                comp.append(w)
-                if w == v:
-                    break
-            if len(comp) >= 2:
-                result.append(comp)
+    # 每个工作帧是 (节点, 该节点邻接边的迭代器)。
+    work: List[Tuple[str, Iterator[str]]] = []
 
-    for v in sorted(nodes):
-        if v not in indices:
-            strongconnect(v)
+    for root in sorted(nodes):
+        if root in indices:
+            continue
+        indices[root] = index_counter
+        lowlink[root] = index_counter
+        index_counter += 1
+        stack.append(root)
+        on_stack[root] = True
+        work.append((root, iter(sorted(edges.get(root, [])))))
+
+        while work:
+            v, it = work[-1]
+            advanced = False
+            for w in it:
+                if w not in indices:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack[w] = True
+                    work.append((w, iter(sorted(edges.get(w, [])))))
+                    advanced = True
+                    break
+                if on_stack.get(w):
+                    lowlink[v] = min(lowlink[v], indices[w])
+            if advanced:
+                continue
+
+            # v 的所有邻接边已处理完，弹帧并回溯 lowlink。
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[v])
+            if lowlink[v] == indices[v]:
+                comp: List[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack[w] = False
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) >= 2:
+                    result.append(comp)
+
+    # Tarjan 输出顺序与 DFS 有关；统一按分量内最小节点排序，保证确定性。
+    result.sort(key=lambda comp: min(comp))
     return result
+
+
+def _edge_record_lookup(edge_records: List[dict]) -> Dict[Tuple[str, str], dict]:
+    """把等待边记录按 (from_rank, to_rank) 建索引，避免报告阶段反复线性扫描。"""
+    return {(e["from_rank"], e["to_rank"]): e for e in edge_records}
+
+
+def _build_cycle_report(comp: List[str], edges: Dict[str, List[str]],
+                        edge_by_pair: Dict[Tuple[str, str], dict]) -> dict:
+    """把一个互等分量（节点数 >=2 的 SCC）转成对外报告。
+
+    * 简单环（每个节点在分量内恰好一条出边、一条入边）：按环路顺序回包，
+      从名字最小的 rank 出发——与旧版输出完全一致。
+    * 分叉互等（分量内存在额外等待边）：列出分量内全部真实等待边，节点按
+      名字排序；旧版沿单条贪心路径取边会漏报 rank，甚至在闭环边缺失时
+      抛 StopIteration（API 层表现为 HTTP 500）。
+    每个互等分量只报告一次，每条边注明通信组与轮次；分量涉及多个组时
+    ``cross_group`` 标为 true。
+    """
+    comp_set = set(comp)
+    internal: Dict[str, List[str]] = {
+        v: sorted(w for w in edges.get(v, []) if w in comp_set) for v in comp
+    }
+    indegree = {v: 0 for v in comp}
+    for outs in internal.values():
+        for w in outs:
+            indegree[w] += 1
+
+    is_simple_ring = (
+        all(len(internal[v]) == 1 for v in comp)
+        and all(indegree[v] == 1 for v in comp)
+    )
+
+    groups_seen = set()
+
+    if is_simple_ring:
+        start = min(comp)
+        ordered = [start]
+        while True:
+            nxt = internal[ordered[-1]][0]
+            if nxt == start:
+                break
+            ordered.append(nxt)
+        cycle_edges = []
+        for a, b in zip(ordered, ordered[1:] + ordered[:1]):
+            rec = edge_by_pair[(a, b)]
+            cycle_edges.append({
+                "from_rank": a,
+                "to_rank": b,
+                "group": rec["group"],
+                "round": rec["round"],
+            })
+            groups_seen.add(rec["group"])
+        return {
+            "nodes": ordered,
+            "edges": cycle_edges,
+            "cross_group": len(groups_seen) > 1,
+        }
+
+    # 分叉互等分量：节点与分量内全部真实等待边都列齐，顺序确定。
+    cycle_edges = []
+    for a in sorted(comp):
+        for b in internal[a]:
+            rec = edge_by_pair[(a, b)]
+            cycle_edges.append({
+                "from_rank": a,
+                "to_rank": b,
+                "group": rec["group"],
+                "round": rec["round"],
+            })
+            groups_seen.add(rec["group"])
+    return {
+        "nodes": sorted(comp),
+        "edges": cycle_edges,
+        "cross_group": len(groups_seen) > 1,
+    }
 
 
 def analyze(groups: Dict[str, List[str]],
@@ -360,32 +471,13 @@ def analyze(groups: Dict[str, List[str]],
             "missing_finished": missing_finished,
         })
 
-    # 互等环：等待图上的强连通分量。
-    cycles: List[dict] = []
-    for comp in _tarjan_scc(blocked_rank_names, edges):
-        comp_set = set(comp)
-        start = min(comp)
-        ordered = [start]
-        seen = {start}
-        while True:
-            nxts = sorted(n for n in edges[ordered[-1]] if n in comp_set and n not in seen)
-            if not nxts:
-                break
-            ordered.append(nxts[0])
-            seen.add(nxts[0])
-        cycle_edges = []
-        groups_seen = set()
-        for a, b in zip(ordered, ordered[1:] + ordered[:1]):
-            rec = next(e for e in edge_records
-                       if e["from_rank"] == a and e["to_rank"] == b)
-            cycle_edges.append({"from_rank": a, "to_rank": b,
-                                "group": rec["group"], "round": rec["round"]})
-            groups_seen.add(rec["group"])
-        cycles.append({
-            "nodes": ordered,
-            "edges": cycle_edges,
-            "cross_group": len(groups_seen) > 1,
-        })
+    # 互等分量：等待图上节点数 >=2 的强连通分量。
+    # 每个分量只报一次；简单环按原环路顺序，分叉分量列齐分量内全部真实等待边。
+    edge_by_pair = _edge_record_lookup(edge_records)
+    cycles: List[dict] = [
+        _build_cycle_report(comp, edges, edge_by_pair)
+        for comp in _tarjan_scc(blocked_rank_names, edges)
+    ]
 
     absent_finished = [
         {"group": g, "round": rnd, "members": sorted(members)}

@@ -17,6 +17,7 @@ EXPECTED = {
     "normal": "completed",
     "cross-group": "deadlock",
     "missing-initiator": "deadlock",
+    "forked-scc": "deadlock",
 }
 
 
@@ -44,8 +45,13 @@ def main() -> int:
                       f"缺席={b['missing_members']} "
                       f"(互等中={b['missing_waiting']}, 已跑完={b['missing_finished']})")
             for c in result["cycles"]:
-                print(f"  互等环(跨组={c['cross_group']}): "
-                      + " -> ".join(c["nodes"] + c["nodes"][:1]))
+                kind = "简单环" if len(c["edges"]) == len(c["nodes"]) else "分叉互等"
+                print(f"  互等分量[{kind}](跨组={c['cross_group']}, "
+                      f"rank 数={len(c['nodes'])}, 边数={len(c['edges'])}): "
+                      + ", ".join(c["nodes"]))
+                for e in c["edges"]:
+                    print(f"    等待边 {e['from_rank']} -> {e['to_rank']} "
+                          f"组={e['group']} 轮次={e['round']}")
             for a in result["absent_finished"]:
                 print(f"  计划已跑完却缺席: 组={a['group']} 轮次={a['round']} "
                       f"成员={a['members']}")
